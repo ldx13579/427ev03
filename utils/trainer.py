@@ -9,6 +9,40 @@ import os
 import json
 from datetime import datetime
 
+try:
+    from data.data_loader import TextProcessor
+except ImportError:
+    import re
+    import jieba
+    
+    class TextProcessor:
+        @staticmethod
+        def clean_text(text: str) -> str:
+            text = text.lower()
+            text = re.sub(r'\s+', ' ', text)
+            text = text.strip()
+            return text
+        
+        @staticmethod
+        def tokenize_chinese(text: str) -> str:
+            tokens = jieba.lcut(text)
+            return ' '.join(tokens)
+        
+        @staticmethod
+        def tokenize_english(text: str) -> str:
+            text = re.sub(r"([.,!?;:'\"()])", r' \1 ', text)
+            return ' '.join(text.split())
+        
+        @staticmethod
+        def add_special_tokens(tokens: str, add_sos: bool = True, add_eos: bool = True) -> str:
+            result = []
+            if add_sos:
+                result.append('<sos>')
+            result.extend(tokens.split())
+            if add_eos:
+                result.append('<eos>')
+            return ' '.join(result)
+
 
 class LabelSmoothingLoss(nn.Module):
     def __init__(self, vocab_size: int, padding_idx: int, smoothing: float = 0.1):
@@ -60,8 +94,6 @@ class Translator:
         
     def translate(self, src_text: str, max_len: int = 128,
                   beam_size: int = 1, return_attn: bool = False) -> Dict:
-        from data import TextProcessor
-        
         src_tokens = TextProcessor.tokenize_chinese(src_text)
         src_tokens = TextProcessor.add_special_tokens(src_tokens, add_sos=False)
         
@@ -345,8 +377,8 @@ class Trainer:
         tgt_pad_mask = (tgt != self.tgt_vocab['<pad>']).unsqueeze(1).unsqueeze(2)
         
         seq_len = tgt.size(1)
-        tgt_sub_mask = torch.triu(torch.ones(seq_len, seq_len), diagonal=1).to(tgt.device)
-        tgt_sub_mask = tgt_sub_mask == 0
+        tgt_sub_mask = torch.triu(torch.ones(seq_len, seq_len, device=tgt.device), diagonal=1)
+        tgt_sub_mask = (tgt_sub_mask == 0).to(tgt_pad_mask.dtype)
         tgt_sub_mask = tgt_sub_mask.unsqueeze(0).unsqueeze(0)
         
         return tgt_pad_mask & tgt_sub_mask

@@ -7,11 +7,14 @@ import json
 import os
 from datetime import datetime
 
+EPSILON = 1e-8
+
 
 class BLEUEvaluator:
-    def __init__(self, n_grams: int = 4, smooth: bool = True):
+    def __init__(self, n_grams: int = 4, smooth: bool = True, epsilon: float = EPSILON):
         self.n_grams = n_grams
         self.smooth = smooth
+        self.epsilon = epsilon
         
     def compute_bleu(self, references: List[List[str]], hypotheses: List[List[str]]) -> Dict:
         assert len(references) == len(hypotheses), "Number of references and hypotheses must match"
@@ -47,9 +50,9 @@ class BLEUEvaluator:
         if self.smooth:
             for i in range(len(avg_precisions)):
                 if avg_precisions[i] == 0:
-                    avg_precisions[i] = 1e-10
-                    
-        log_precisions = [math.log(p) for p in avg_precisions]
+                    avg_precisions[i] = self.epsilon
+        
+        log_precisions = [math.log(max(p, self.epsilon)) for p in avg_precisions]
         geo_mean = math.exp(sum(log_precisions) / len(log_precisions))
         
         bleu_score = bp * geo_mean
@@ -102,66 +105,136 @@ class AlignmentAnalyzer:
         self.src_vocab = src_vocab
         self.tgt_vocab = tgt_vocab
         
+    def _validate_attn_shape(self, attn_tensor: torch.Tensor) -> Tuple[bool, Dict]:
+        if attn_tensor is None:
+            return False, {'error': 'Attention tensor is None'}
+            
+        ndim = attn_tensor.ndim
+        if ndim != 4:
+            return False, {
+                'error': f'Expected 4D attention tensor, got {ndim}D',
+                'shape': list(attn_tensor.shape)
+            }
+            
+        return True, {
+            'batch_size': attn_tensor.size(0),
+            'num_heads': attn_tensor.size(1),
+            'tgt_len': attn_tensor.size(2),
+            'src_len': attn_tensor.size(3)
+        }
+        
     def analyze_alignment(self, cross_attn_weights: List[torch.Tensor],
                           src_tokens: List[str], tgt_tokens: List[str]) -> Dict:
         results = {
             'alignments': [],
             'max_alignment_scores': [],
             'average_alignment_quality': 0.0,
-            'long_sentence_alignments': []
+            'long_sentence_alignments': [],
+            'skipped_layers': 0,
+            'total_layers': len(cross_attn_weights) if cross_attn_weights else 0
         }
         
-        for layer_attn in cross_attn_weights:
-            batch_size, num_heads, tgt_len, src_len = layer_attn.shape
+        if not cross_attn_weights:
+            return results
+            
+        all_scores = []
+        
+        for layer_idx, layer_attn in enumerate(cross_attn_weights):
+            is_valid, shape_info = self._validate_attn_shape(layer_attn)
+            
+            if not is_valid:
+                print(f"Warning: Skipping layer {layer_idx} due to invalid shape: {shape_info}")
+                results['skipped_layers'] += 1
+                continue
+                
+            batch_size = shape_info['batch_size']
+            num_heads = shape_info['num_heads']
             
             for batch in range(batch_size):
                 for head in range(num_heads):
-                    attn_matrix = layer_attn[batch, head].cpu().numpy()
-                    
-                    max_indices = attn_matrix.argmax(axis=1)
-                    max_scores = attn_matrix.max(axis=1)
-                    
-                    alignment_pairs = []
-                    for tgt_pos, src_pos in enumerate(max_indices):
-                        if tgt_pos < len(tgt_tokens) and src_pos < len(src_tokens):
-                            alignment_pairs.append({
-                                'tgt_token': tgt_tokens[tgt_pos] if tgt_pos < len(tgt_tokens) else '',
-                                'src_token': src_tokens[src_pos] if src_pos < len(src_tokens) else '',
-                                'tgt_position': tgt_pos,
-                                'src_position': src_pos,
-                                'attention_score': float(max_scores[tgt_pos])
-                            })
-                            
-                    results['alignments'].append({
-                        'batch': batch,
-                        'head': head,
-                        'pairs': alignment_pairs
-                    })
-                    
-                    results['max_alignment_scores'].append({
-                        'batch': batch,
-                        'head': head,
-                        'scores': max_scores.tolist()
-                    })
-                    
+                    try:
+                        attn_matrix = layer_attn[batch, head].cpu().numpy()
+                        
+                        max_indices = attn_matrix.argmax(axis=1)
+                        max_scores = attn_matrix.max(axis=1)
+                        
+                        all_scores.extend(max_scores.tolist())
+                        
+                        alignment_pairs = []
+                        for tgt_pos, src_pos in enumerate(max_indices):
+                            if tgt_pos < len(tgt_tokens) and src_pos < len(src_tokens):
+                                alignment_pairs.append({
+                                    'tgt_token': tgt_tokens[tgt_pos] if tgt_pos < len(tgt_tokens) else '',
+                                    'src_token': src_tokens[src_pos] if src_pos < len(src_tokens) else '',
+                                    'tgt_position': tgt_pos,
+                                    'src_position': int(src_pos),
+                                    'attention_score': float(max_scores[tgt_pos])
+                                })
+                                
+                        results['alignments'].append({
+                            'layer': layer_idx,
+                            'batch': batch,
+                            'head': head,
+                            'pairs': alignment_pairs
+                        })
+                        
+                        results['max_alignment_scores'].append({
+                            'layer': layer_idx,
+                            'batch': batch,
+                            'head': head,
+                            'scores': max_scores.tolist()
+                        })
+                        
+                    except Exception as e:
+                        print(f"Warning: Error processing layer {layer_idx}, batch {batch}, head {head}: {e}")
+                        continue
+                        
+        if all_scores:
+            results['average_alignment_quality'] = sum(all_scores) / len(all_scores)
+            
         return results
         
     def compute_alignment_consistency(self, attn_weights_list: List[torch.Tensor]) -> float:
+        if not attn_weights_list:
+            return 0.0
+            
         if len(attn_weights_list) < 2:
             return 1.0
             
         consistencies = []
+        valid_pairs = 0
+        
         for layer_idx in range(len(attn_weights_list) - 1):
             current_attn = attn_weights_list[layer_idx]
             next_attn = attn_weights_list[layer_idx + 1]
             
-            current_max = current_attn.argmax(dim=-1)
-            next_max = next_attn.argmax(dim=-1)
+            is_valid_current, _ = self._validate_attn_shape(current_attn)
+            is_valid_next, _ = self._validate_attn_shape(next_attn)
             
-            consistency = (current_max == next_max).float().mean().item()
-            consistencies.append(consistency)
+            if not is_valid_current or not is_valid_next:
+                continue
+                
+            if current_attn.shape != next_attn.shape:
+                print(f"Warning: Shape mismatch between layer {layer_idx} and {layer_idx + 1}: "
+                      f"{current_attn.shape} vs {next_attn.shape}")
+                continue
+                
+            try:
+                current_max = current_attn.argmax(dim=-1)
+                next_max = next_attn.argmax(dim=-1)
+                
+                consistency = (current_max == next_max).float().mean().item()
+                consistencies.append(consistency)
+                valid_pairs += 1
+                
+            except Exception as e:
+                print(f"Warning: Error computing consistency between layer {layer_idx} and {layer_idx + 1}: {e}")
+                continue
+                
+        if not consistencies:
+            return 0.0
             
-        return sum(consistencies) / len(consistencies) if consistencies else 0.0
+        return sum(consistencies) / len(consistencies)
 
 
 class PositionalEncodingComparator:
