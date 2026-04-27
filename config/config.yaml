@@ -1,0 +1,40 @@
+transformer_version: "1.0.0"
+
+data:
+  source_lang: "zh"
+  target_lang: "en"
+  max_seq_len: 128
+  min_freq: 5
+  train_file: "data/train.txt"
+  val_file: "data/val.txt"
+  test_file: "data/test.txt"
+  vocab_file: "data/vocab.pkl"
+
+model:
+  d_model: 512
+  d_ff: 2048
+  n_heads: 8
+  n_layers: 6
+  dropout: 0.1
+  pos_encoding: "sinusoidal"
+  share_embeddings: true
+
+training:
+  batch_size: 32
+  epochs: 30
+  learning_rate: 0.0001
+  warmup_steps: 4000
+  grad_clip: 1.0
+  label_smoothing: 0.1
+  early_stopping_patience: 5
+
+pos_encodings:
+  - "sinusoidal"
+  - "learnable"
+  - "rotary"
+
+logging:
+  log_dir: "logs"
+  checkpoint_dir: "checkpoints"
+  log_interval: 100
+  eval_interval: 1000
