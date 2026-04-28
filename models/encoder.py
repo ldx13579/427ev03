@@ -1,7 +1,10 @@
 import torch
 import torch.nn as nn
 from typing import Optional
-from .layers import MultiHeadAttention, PositionWiseFeedForward, LayerNorm, SublayerConnection
+from .layers import (
+    MultiHeadAttention, PositionWiseFeedForward, LayerNorm, SublayerConnection,
+    AttentionConfig
+)
 from .positional_encoding import (
     SinusoidalPositionalEncoding, LearnablePositionalEncoding, 
     RotaryPositionalEncoding, FlippedPositionalEncoding, RotaryFlippedPositionalEncoding
@@ -21,13 +24,20 @@ class EncoderLayer(nn.Module):
         
     def forward(self, x: torch.Tensor, mask: torch.Tensor = None, 
                 use_rotary: bool = False, rotary_emb: nn.Module = None,
-                syntax_boundaries: Optional[torch.Tensor] = None) -> tuple:
-        x, attn_weights = self.sublayer1(
-            x, 
-            lambda x: self.self_attn(
-                x, x, x, mask, use_rotary, rotary_emb, syntax_boundaries
+                syntax_boundaries: Optional[torch.Tensor] = None,
+                attn_config: Optional[AttentionConfig] = None) -> tuple:
+        if attn_config is not None:
+            x, attn_weights = self.sublayer1(
+                x, 
+                lambda x: self.self_attn(x, x, x, mask, attn_config=attn_config)
             )
-        )
+        else:
+            x, attn_weights = self.sublayer1(
+                x, 
+                lambda x: self.self_attn(
+                    x, x, x, mask, use_rotary, rotary_emb, syntax_boundaries
+                )
+            )
         x = self.sublayer2(x, self.feed_forward)
         return x, attn_weights
 

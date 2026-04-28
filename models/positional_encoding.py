@@ -94,14 +94,21 @@ class FlippedPositionalEncoding(nn.Module):
         self.use_bidirectional = use_bidirectional
         self.dropout = nn.Dropout(p=dropout)
         
-        self.forward_weights = nn.Parameter(torch.ones(1))
-        self.backward_weights = nn.Parameter(torch.ones(1))
+        self.gate_input_dim = d_model * 3 + d_model + 4
+        self.gate_hidden_dim = d_model
+        
         self.gate = nn.Sequential(
-            nn.Linear(d_model, d_model // 2),
+            nn.Linear(self.gate_input_dim, self.gate_hidden_dim),
+            nn.LayerNorm(self.gate_hidden_dim),
             nn.Tanh(),
-            nn.Linear(d_model // 2, 2),
+            nn.Linear(self.gate_hidden_dim, self.gate_hidden_dim // 2),
+            nn.LayerNorm(self.gate_hidden_dim // 2),
+            nn.Tanh(),
+            nn.Linear(self.gate_hidden_dim // 2, 2),
             nn.Softmax(dim=-1)
         )
+        
+        self.len_embedding = nn.Embedding(max_len + 1, d_model)
         
         self._build_positional_encodings(max_len, d_model, base)
         
@@ -126,24 +133,106 @@ class FlippedPositionalEncoding(nn.Module):
         self.register_buffer('pe_forward', pe_forward)
         self.register_buffer('pe_backward', pe_backward)
         
-    def forward(self, x: torch.Tensor, seq_lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def _build_gate_input(self, x: torch.Tensor, 
+                          seq_lengths: Optional[torch.Tensor] = None,
+                          padding_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        batch_size, seq_len, d_model = x.shape
+        
+        gate_components = []
+        
+        gate_components.append(x)
+        
+        if padding_mask is not None:
+            if padding_mask.dim() == 4:
+                padding_mask = padding_mask[:, 0, 0, :]
+            elif padding_mask.dim() == 3:
+                padding_mask = padding_mask[:, 0, :]
+            elif padding_mask.dim() != 2:
+                padding_mask = torch.ones(batch_size, seq_len, dtype=torch.bool, device=x.device)
+        else:
+            padding_mask = torch.ones(batch_size, seq_len, dtype=torch.bool, device=x.device)
+            
+        padding_mask_float = padding_mask.unsqueeze(-1).float()
+        
+        x_masked = x * padding_mask_float
+        
+        valid_count = padding_mask.sum(dim=1, keepdim=True).float() + 1e-8
+        mean_pooled = x_masked.sum(dim=1, keepdim=True) / valid_count.unsqueeze(-1)
+        mean_pooled = mean_pooled.expand(-1, seq_len, -1)
+        gate_components.append(mean_pooled)
+        
+        x_for_max = x_masked.masked_fill(~padding_mask.unsqueeze(-1), float('-inf'))
+        max_pooled, _ = x_for_max.max(dim=1, keepdim=True)
+        max_pooled = max_pooled.masked_fill(max_pooled == float('-inf'), 0.0)
+        max_pooled = max_pooled.expand(-1, seq_len, -1)
+        gate_components.append(max_pooled)
+        
+        if seq_lengths is not None:
+            if seq_lengths.dim() == 0:
+                seq_lengths = seq_lengths.unsqueeze(0)
+            
+            if seq_lengths.dim() == 1:
+                seq_lengths_batch = seq_lengths.unsqueeze(1).expand(-1, seq_len)
+            else:
+                seq_lengths_batch = seq_lengths[:, :seq_len]
+                
+            len_norm = seq_lengths_batch.float() / self.max_len
+            len_norm = len_norm.unsqueeze(-1)
+            gate_components.append(len_norm)
+            
+            len_embed_indices = torch.clamp(seq_lengths_batch.long(), 0, self.max_len)
+            len_embed = self.len_embedding(len_embed_indices)
+            gate_components.append(len_embed)
+        else:
+            default_len = torch.full((batch_size, seq_len, 1), 
+                                      seq_len / self.max_len, 
+                                      dtype=torch.float, device=x.device)
+            gate_components.append(default_len)
+            
+            default_embed = torch.zeros(batch_size, seq_len, d_model, 
+                                         dtype=torch.float, device=x.device)
+            gate_components.append(default_embed)
+            
+        position_ratios = torch.arange(seq_len, device=x.device).float() / max(seq_len, 1)
+        position_ratios = position_ratios.unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, -1)
+        gate_components.append(position_ratios)
+        
+        rev_position_ratios = torch.flip(position_ratios, dims=[1])
+        gate_components.append(rev_position_ratios)
+        
+        gate_input = torch.cat(gate_components, dim=-1)
+        
+        actual_dim = gate_input.size(-1)
+        expected_dim = self.gate_input_dim
+        
+        if actual_dim != expected_dim:
+            if not hasattr(self, '_gate_adapter'):
+                self._gate_adapter = nn.Linear(actual_dim, expected_dim).to(x.device)
+                nn.init.xavier_uniform_(self._gate_adapter.weight)
+            gate_input = self._gate_adapter(gate_input)
+        
+        return gate_input
+        
+    def forward(self, x: torch.Tensor, seq_lengths: Optional[torch.Tensor] = None,
+                padding_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         batch_size, seq_len, d_model = x.shape
         
         pe_fwd = self.pe_forward[:, :seq_len, :]
         pe_bwd = self.pe_backward[:, :seq_len, :]
         
-        if self.use_bidirectional and seq_lengths is not None:
-            gates = self.gate(x)
-            gate_fwd = gates[..., 0:1]
-            gate_bwd = gates[..., 1:2]
-            
-            pe_combined = gate_fwd * pe_fwd + gate_bwd * pe_bwd
-        elif self.use_bidirectional:
-            fw = torch.sigmoid(self.forward_weights)
-            bw = torch.sigmoid(self.backward_weights)
-            pe_combined = fw * pe_fwd + bw * pe_bwd
+        if self.use_bidirectional:
+            try:
+                gate_input = self._build_gate_input(x, seq_lengths, padding_mask)
+                gates = self.gate(gate_input)
+                gate_fwd = gates[..., 0:1]
+                gate_bwd = gates[..., 1:2]
+                
+                pe_combined = gate_fwd * pe_fwd + gate_bwd * pe_bwd
+            except Exception as e:
+                print(f"Warning: Gate computation failed, using equal weights. Error: {e}")
+                pe_combined = 0.5 * pe_fwd + 0.5 * pe_bwd
         else:
-            pe_combined = pe_fwd + pe_backward
+            pe_combined = pe_fwd + pe_bwd
             
         x = x + pe_combined
         return self.dropout(x)

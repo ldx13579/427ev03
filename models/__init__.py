@@ -1,6 +1,6 @@
 from .layers import (
     MultiHeadAttention, PositionWiseFeedForward, LayerNorm, SublayerConnection,
-    SyntaxTreeBias
+    SyntaxTreeBias, AttentionConfig
 )
 from .positional_encoding import (
     SinusoidalPositionalEncoding, LearnablePositionalEncoding, RotaryPositionalEncoding,
@@ -12,7 +12,7 @@ from .transformer import Transformer, TransformerConfig
 
 __all__ = [
     'MultiHeadAttention', 'PositionWiseFeedForward', 'LayerNorm', 'SublayerConnection',
-    'SyntaxTreeBias',
+    'SyntaxTreeBias', 'AttentionConfig',
     'SinusoidalPositionalEncoding', 'LearnablePositionalEncoding', 'RotaryPositionalEncoding',
     'FlippedPositionalEncoding', 'RotaryFlippedPositionalEncoding',
     'Encoder', 'EncoderLayer', 'Decoder', 'DecoderLayer', 'Transformer', 'TransformerConfig'

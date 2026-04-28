@@ -2,7 +2,60 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
-from typing import Optional
+from typing import Optional, Dict, Any
+from dataclasses import dataclass, field
+
+
+@dataclass
+class AttentionConfig:
+    use_rotary: bool = False
+    rotary_emb: Optional[nn.Module] = None
+    use_syntax_bias: bool = False
+    syntax_boundaries: Optional[torch.Tensor] = None
+    padding_mask: Optional[torch.Tensor] = None
+    seq_lengths: Optional[torch.Tensor] = None
+    extra_kwargs: Dict[str, Any] = field(default_factory=dict)
+    
+    @classmethod
+    def create(cls, 
+               use_rotary: bool = False,
+               rotary_emb: Optional[nn.Module] = None,
+               use_syntax_bias: bool = False,
+               syntax_boundaries: Optional[torch.Tensor] = None,
+               padding_mask: Optional[torch.Tensor] = None,
+               seq_lengths: Optional[torch.Tensor] = None,
+               **kwargs) -> 'AttentionConfig':
+        return cls(
+            use_rotary=use_rotary,
+            rotary_emb=rotary_emb,
+            use_syntax_bias=use_syntax_bias,
+            syntax_boundaries=syntax_boundaries,
+            padding_mask=padding_mask,
+            seq_lengths=seq_lengths,
+            extra_kwargs=kwargs
+        )
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'use_rotary': self.use_rotary,
+            'rotary_emb': self.rotary_emb,
+            'use_syntax_bias': self.use_syntax_bias,
+            'syntax_boundaries': self.syntax_boundaries,
+            'padding_mask': self.padding_mask,
+            'seq_lengths': self.seq_lengths,
+            **self.extra_kwargs
+        }
+    
+    def clone(self) -> 'AttentionConfig':
+        return AttentionConfig(
+            use_rotary=self.use_rotary,
+            rotary_emb=self.rotary_emb,
+            use_syntax_bias=self.use_syntax_bias,
+            syntax_boundaries=self.syntax_boundaries,
+            padding_mask=self.padding_mask,
+            seq_lengths=self.seq_lengths,
+            extra_kwargs=self.extra_kwargs.copy()
+        )
 
 
 class MultiHeadAttention(nn.Module):
@@ -28,7 +81,16 @@ class MultiHeadAttention(nn.Module):
         
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, 
                 mask: torch.Tensor = None, use_rotary: bool = False,
-                rotary_emb: nn.Module = None, syntax_boundaries: Optional[torch.Tensor] = None) -> tuple:
+                rotary_emb: nn.Module = None, syntax_boundaries: Optional[torch.Tensor] = None,
+                attn_config: Optional[AttentionConfig] = None) -> tuple:
+        if attn_config is not None:
+            use_rotary = attn_config.use_rotary
+            rotary_emb = attn_config.rotary_emb
+            if syntax_boundaries is None:
+                syntax_boundaries = attn_config.syntax_boundaries
+            if not self.use_syntax_bias:
+                self.use_syntax_bias = attn_config.use_syntax_bias
+        
         batch_size = q.size(0)
         seq_len_q = q.size(1)
         seq_len_k = k.size(1)

@@ -1,7 +1,10 @@
 import torch
 import torch.nn as nn
 from typing import Optional
-from .layers import MultiHeadAttention, PositionWiseFeedForward, LayerNorm, SublayerConnection
+from .layers import (
+    MultiHeadAttention, PositionWiseFeedForward, LayerNorm, SublayerConnection,
+    AttentionConfig
+)
 from .positional_encoding import (
     SinusoidalPositionalEncoding, LearnablePositionalEncoding, 
     RotaryPositionalEncoding, FlippedPositionalEncoding, RotaryFlippedPositionalEncoding
@@ -23,16 +26,30 @@ class DecoderLayer(nn.Module):
     def forward(self, x: torch.Tensor, enc_output: torch.Tensor,
                 src_mask: torch.Tensor = None, tgt_mask: torch.Tensor = None,
                 use_rotary: bool = False, rotary_emb: nn.Module = None,
-                syntax_boundaries: Optional[torch.Tensor] = None) -> tuple:
-        x, self_attn_weights = self.sublayer1(
-            x, 
-            lambda x: self.self_attn(x, x, x, tgt_mask, use_rotary, rotary_emb, syntax_boundaries)
-        )
+                syntax_boundaries: Optional[torch.Tensor] = None,
+                self_attn_config: Optional[AttentionConfig] = None,
+                cross_attn_config: Optional[AttentionConfig] = None) -> tuple:
+        if self_attn_config is not None:
+            x, self_attn_weights = self.sublayer1(
+                x, 
+                lambda x: self.self_attn(x, x, x, tgt_mask, attn_config=self_attn_config)
+            )
+        else:
+            x, self_attn_weights = self.sublayer1(
+                x, 
+                lambda x: self.self_attn(x, x, x, tgt_mask, use_rotary, rotary_emb, syntax_boundaries)
+            )
         
-        x, cross_attn_weights = self.sublayer2(
-            x, 
-            lambda x: self.cross_attn(x, enc_output, enc_output, src_mask, use_rotary, rotary_emb, syntax_boundaries)
-        )
+        if cross_attn_config is not None:
+            x, cross_attn_weights = self.sublayer2(
+                x, 
+                lambda x: self.cross_attn(x, enc_output, enc_output, src_mask, attn_config=cross_attn_config)
+            )
+        else:
+            x, cross_attn_weights = self.sublayer2(
+                x, 
+                lambda x: self.cross_attn(x, enc_output, enc_output, src_mask, use_rotary, rotary_emb, syntax_boundaries)
+            )
         
         x = self.sublayer3(x, self.feed_forward)
         

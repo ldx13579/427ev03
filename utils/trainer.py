@@ -374,14 +374,22 @@ class Trainer:
         print(f'Best Validation Loss: {best_val_loss:.4f}')
         
     def _generate_tgt_mask(self, tgt: torch.Tensor) -> torch.Tensor:
-        tgt_pad_mask = (tgt != self.tgt_vocab['<pad>']).unsqueeze(1).unsqueeze(2)
+        batch_size, seq_len = tgt.shape
+        pad_token = self.tgt_vocab['<pad>']
         
-        seq_len = tgt.size(1)
-        tgt_sub_mask = torch.triu(torch.ones(seq_len, seq_len, device=tgt.device), diagonal=1)
-        tgt_sub_mask = (tgt_sub_mask == 0).to(tgt_pad_mask.dtype)
-        tgt_sub_mask = tgt_sub_mask.unsqueeze(0).unsqueeze(0)
+        padding_mask = (tgt != pad_token)
         
-        return tgt_pad_mask & tgt_sub_mask
+        tgt_pad_mask = padding_mask.unsqueeze(1).unsqueeze(2)
+        
+        future_mask = torch.triu(torch.ones(seq_len, seq_len, device=tgt.device), diagonal=1)
+        future_mask = (future_mask == 0)
+        future_mask = future_mask.unsqueeze(0).unsqueeze(0)
+        
+        future_mask = future_mask.to(tgt_pad_mask.dtype)
+        
+        combined_mask = tgt_pad_mask & future_mask
+        
+        return combined_mask
     
     def _save_checkpoint(self, epoch: int, loss: float, is_best: bool = False):
         checkpoint = {
