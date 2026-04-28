@@ -415,3 +415,240 @@ class Trainer:
         self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         
         print(f"Loaded checkpoint from epoch {checkpoint['epoch']} with loss {checkpoint['loss']:.4f}")
+
+
+class CurriculumTrainer(Trainer):
+    def __init__(self, model: nn.Module, curriculum_data_manager, val_loader,
+                 src_vocab, tgt_vocab, config: Dict,
+                 device: Optional[torch.device] = None):
+        super().__init__(model, None, val_loader, src_vocab, tgt_vocab, config, device)
+        
+        self.curriculum_manager = curriculum_data_manager
+        self.use_curriculum = True
+        
+        self.use_syntax_bias = config.get('use_syntax_bias', False)
+        
+        self.curriculum_stats = {
+            'epoch_thresholds': [],
+            'samples_per_epoch': []
+        }
+        
+    def train_with_curriculum(self, epochs: int):
+        best_val_loss = float('inf')
+        patience = self.config.get('early_stopping_patience', 5)
+        no_improvement = 0
+        
+        if self.curriculum_manager.sampler is None:
+            self.curriculum_manager.create_curriculum_sampler(
+                batch_size=self.config.get('batch_size', 32),
+                total_epochs=epochs,
+                start_threshold=self.config.get('curriculum_start_threshold', 20),
+                end_threshold=self.config.get('curriculum_end_threshold', 128),
+                strategy=self.config.get('curriculum_strategy', 'linear')
+            )
+            
+        for epoch in range(1, epochs + 1):
+            print(f'\nStarting Epoch {epoch}/{epochs}')
+            
+            stats = self.curriculum_manager.get_curriculum_stats()
+            threshold = stats.get('current_threshold', 'N/A')
+            self.curriculum_stats['epoch_thresholds'].append(threshold)
+            
+            print(f'Curriculum Threshold: {threshold} tokens')
+            print(f'Eligible Samples: {stats.get("eligible_samples", "N/A")}')
+            
+            try:
+                self.train_loader = self.curriculum_manager.get_current_dataloader(
+                    max_seq_len=self.config.get('max_seq_len', 128),
+                    batch_size=self.config.get('batch_size', 32)
+                )
+            except ValueError as e:
+                print(f"Warning: {e}")
+                print("Falling back to using all available data...")
+                self.train_loader = self.curriculum_manager.create_dataloader(
+                    self.curriculum_manager.src_texts,
+                    self.curriculum_manager.tgt_texts,
+                    batch_size=self.config.get('batch_size', 32),
+                    shuffle=True,
+                    max_seq_len=self.config.get('max_seq_len', 128)
+                )
+                
+            train_loss = self.train_epoch(epoch)
+            val_loss = self.validate()
+            
+            self.curriculum_stats['samples_per_epoch'].append(
+                len(self.train_loader.dataset) if hasattr(self.train_loader, 'dataset') else 0
+            )
+            
+            current_lr = self.optimizer.param_groups[0]['lr']
+            self.training_history['learning_rate'].append(current_lr)
+            
+            print(f'\nEpoch {epoch} Summary:')
+            print(f'Train Loss: {train_loss:.4f}')
+            print(f'Validation Loss: {val_loss:.4f}')
+            print(f'Learning Rate: {current_lr:.6f}')
+            
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                no_improvement = 0
+                self._save_checkpoint(epoch, best_val_loss, is_best=True)
+                print(f'New best model saved! Validation Loss: {best_val_loss:.4f}')
+            else:
+                no_improvement += 1
+                print(f'No improvement for {no_improvement} epochs')
+                
+            self._save_checkpoint(epoch, val_loss, is_best=False)
+            self._save_training_history()
+            self._save_curriculum_stats()
+            
+            self.curriculum_manager.sampler.step()
+            
+            if no_improvement >= patience:
+                print(f'\nEarly stopping triggered after {patience} epochs without improvement')
+                break
+                
+        print('\nTraining completed!')
+        print(f'Best Validation Loss: {best_val_loss:.4f}')
+        
+    def train_epoch(self, epoch: int) -> float:
+        self.model.train()
+        total_loss = 0.0
+        num_batches = 0
+        
+        for batch_idx, batch in enumerate(self.train_loader):
+            src = batch['src'].to(self.device)
+            tgt = batch['tgt'].to(self.device)
+            src_lens = batch['src_lens'].to(self.device)
+            tgt_lens = batch['tgt_lens'].to(self.device)
+            
+            src_mask = (src != self.src_vocab['<pad>']).unsqueeze(1).unsqueeze(2)
+            tgt_mask = self._generate_tgt_mask(tgt)
+            
+            tgt_input = tgt[:, :-1]
+            tgt_output = tgt[:, 1:]
+            
+            self.optimizer.zero_grad()
+            
+            syntax_boundaries = None
+            if self.use_syntax_bias:
+                syntax_boundaries = self._estimate_syntax_boundaries(src, src_lens)
+                
+            output = self.model(
+                src, tgt_input, src_mask, tgt_mask,
+                syntax_boundaries=syntax_boundaries,
+                src_lengths=src_lens,
+                tgt_lengths=tgt_lens
+            )
+            logits = output['output']
+            
+            loss = self.criterion(logits, tgt_output)
+            loss.backward()
+            
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+            
+            self.optimizer.step()
+            self.scheduler.step()
+            
+            total_loss += loss.item()
+            num_batches += 1
+            
+            if (batch_idx + 1) % self.log_interval == 0:
+                print(f'Epoch {epoch}, Batch {batch_idx + 1}, Loss: {loss.item():.4f}')
+                
+        avg_loss = total_loss / num_batches
+        self.training_history['train_loss'].append(avg_loss)
+        
+        return avg_loss
+    
+    def _estimate_syntax_boundaries(self, src: torch.Tensor, src_lens: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len = src.shape
+        boundaries = torch.zeros(batch_size, seq_len, device=src.device)
+        
+        punct_tokens = [
+            self.src_vocab.get('，', 0),
+            self.src_vocab.get('。', 0),
+            self.src_vocab.get('、', 0),
+            self.src_vocab.get('；', 0),
+            self.src_vocab.get('：', 0),
+            self.src_vocab.get(',', 0),
+            self.src_vocab.get('.', 0),
+            self.src_vocab.get(';', 0),
+            self.src_vocab.get(':', 0),
+        ]
+        
+        for batch in range(batch_size):
+            actual_len = min(int(src_lens[batch]), seq_len)
+            for pos in range(actual_len):
+                if src[batch, pos].item() in punct_tokens:
+                    if pos + 1 < seq_len:
+                        boundaries[batch, pos + 1] = 1
+                        
+        return boundaries
+    
+    def _save_curriculum_stats(self):
+        stats_file = os.path.join(self.log_dir, f'curriculum_stats_{self.model.pos_encoding}.json')
+        with open(stats_file, 'w', encoding='utf-8') as f:
+            json.dump(self.curriculum_stats, f, indent=2)
+
+
+class PositionalEncodingExperiment:
+    def __init__(self, config):
+        self.config = config
+        self.results = {}
+        
+    def run_experiment(self, pos_encoding_type: str,
+                       use_curriculum: bool = True,
+                       use_syntax_bias: bool = False) -> Dict:
+        print(f"\n{'='*60}")
+        print(f"Running Experiment: {pos_encoding_type}")
+        print(f"{'='*60}")
+        print(f"Curriculum Learning: {use_curriculum}")
+        print(f"Syntax Tree Bias: {use_syntax_bias}")
+        
+        experiment_config = self.config.copy()
+        experiment_config['model']['pos_encoding'] = pos_encoding_type
+        experiment_config['use_syntax_bias'] = use_syntax_bias
+        
+        return {
+            'pos_encoding': pos_encoding_type,
+            'use_curriculum': use_curriculum,
+            'use_syntax_bias': use_syntax_bias,
+            'config': experiment_config
+        }
+        
+    def compare_encodings(self, encodings: List[str] = None,
+                         use_curriculum: bool = True,
+                         use_syntax_bias: bool = False) -> Dict:
+        if encodings is None:
+            encodings = ['rotary', 'flipped', 'rotary_flipped']
+            
+        print(f"\n{'='*60}")
+        print("POSITIONAL ENCODING COMPARISON EXPERIMENT")
+        print(f"{'='*60}")
+        print(f"Comparing: {encodings}")
+        print(f"Curriculum Learning: {use_curriculum}")
+        print(f"Syntax Bias: {use_syntax_bias}")
+        
+        comparison_results = {
+            'timestamp': datetime.now().isoformat(),
+            'encodings': encodings,
+            'use_curriculum': use_curriculum,
+            'use_syntax_bias': use_syntax_bias,
+            'results': {}
+        }
+        
+        for enc_type in encodings:
+            result = self.run_experiment(
+                enc_type, 
+                use_curriculum=use_curriculum,
+                use_syntax_bias=use_syntax_bias
+            )
+            comparison_results['results'][enc_type] = result
+            
+        self.results = comparison_results
+        return comparison_results
+    
+    def save_results(self, filepath: str):
+        with open(filepath, 'w', encoding='utf-8') as f:
+            json.dump(self.results, f, indent=2, ensure_ascii=False)
+        print(f"Experiment results saved to: {filepath}")

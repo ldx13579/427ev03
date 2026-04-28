@@ -1,4 +1,4 @@
-transformer_version: "1.0.0"
+transformer_version: "2.0.0"
 
 data:
   source_lang: "zh"
@@ -16,8 +16,9 @@ model:
   n_heads: 8
   n_layers: 6
   dropout: 0.1
-  pos_encoding: "sinusoidal"
+  pos_encoding: "rotary"
   share_embeddings: true
+  use_syntax_bias: false
 
 training:
   batch_size: 32
@@ -28,10 +29,29 @@ training:
   label_smoothing: 0.1
   early_stopping_patience: 5
 
+curriculum_learning:
+  enabled: true
+  start_threshold: 20
+  end_threshold: 128
+  strategy: "linear"
+
 pos_encodings:
   - "sinusoidal"
   - "learnable"
   - "rotary"
+  - "flipped"
+  - "rotary_flipped"
+
+comparison:
+  encodings_to_compare:
+    - "rotary"
+    - "flipped"
+    - "rotary_flipped"
+  long_sentence_threshold: 50
+  metrics:
+    - "bleu"
+    - "alignment_quality"
+    - "convergence_epoch"
 
 logging:
   log_dir: "logs"

@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 
 from utils.config import ConfigManager
-from utils.trainer import Trainer, Translator
+from utils.trainer import Trainer, Translator, CurriculumTrainer
 from utils.evaluator import BLEUEvaluator, PositionalEncodingComparator, LongSentenceEvaluator
-from data.data_loader import DataManager, TextProcessor
+from data.data_loader import DataManager, CurriculumDataManager, TextProcessor
 from models.transformer import Transformer
 
 
@@ -91,6 +91,95 @@ def train_model(args, config):
     trainer.train(epochs=config.get('training.epochs', 30))
     
     print("\nTraining completed!")
+    return trainer, data_manager
+
+
+def train_with_curriculum(args, config):
+    print("=" * 60)
+    print("Starting Curriculum Learning Training")
+    print("=" * 60)
+    
+    use_syntax_bias = args.use_syntax_bias or config.get('model.use_syntax_bias', False)
+    
+    print(f"\nCurriculum Learning: Enabled")
+    print(f"Syntax Tree Bias: {use_syntax_bias}")
+    
+    data_manager = CurriculumDataManager(config.get_data_config())
+    
+    print("\nLoading and preprocessing data...")
+    train_src_processed, train_tgt_processed = data_manager.load_and_prepare_curriculum(
+        config.get('data.train_file'),
+        build_vocab=True,
+        min_freq=config.get('data.min_freq', 5)
+    )
+    
+    val_src, val_tgt = data_manager.load_parallel_data(config.get('data.val_file'))
+    val_src_processed, val_tgt_processed = data_manager.preprocess_data(
+        val_src, val_tgt,
+        build_vocab=False
+    )
+    
+    print(f"Vocabulary sizes:")
+    print(f"  Source (Chinese): {len(data_manager.src_vocab)}")
+    print(f"  Target (English): {len(data_manager.tgt_vocab)}")
+    
+    print("\nCreating validation dataloader...")
+    val_loader = data_manager.create_dataloader(
+        val_src_processed, val_tgt_processed,
+        batch_size=config.get('training.batch_size', 32),
+        shuffle=False,
+        max_seq_len=config.get('data.max_seq_len', 128)
+    )
+    
+    print("\nBuilding model...")
+    model = Transformer(
+        src_vocab_size=len(data_manager.src_vocab),
+        tgt_vocab_size=len(data_manager.tgt_vocab),
+        d_model=config.get('model.d_model', 512),
+        d_ff=config.get('model.d_ff', 2048),
+        n_heads=config.get('model.n_heads', 8),
+        n_layers=config.get('model.n_layers', 6),
+        max_len=config.get('data.max_seq_len', 5000),
+        pos_encoding=config.get('model.pos_encoding', 'rotary'),
+        dropout=config.get('model.dropout', 0.1),
+        share_embeddings=config.get('model.share_embeddings', True),
+        use_syntax_bias=use_syntax_bias
+    )
+    
+    print(f"Model configuration:")
+    print(f"  Positional encoding: {config.get('model.pos_encoding', 'rotary')}")
+    print(f"  d_model: {config.get('model.d_model', 512)}")
+    print(f"  n_heads: {config.get('model.n_heads', 8)}")
+    print(f"  n_layers: {config.get('model.n_layers', 6)}")
+    print(f"  Syntax Bias: {use_syntax_bias}")
+    
+    print(f"\nTotal parameters: {sum(p.numel() for p in model.parameters()):,}")
+    print(f"Trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+    
+    print("\nSaving vocabulary...")
+    vocab_file = config.get('data.vocab_file', 'data/vocab.pkl')
+    os.makedirs(os.path.dirname(vocab_file), exist_ok=True)
+    data_manager.save_vocabs(vocab_file)
+    
+    training_config = config.get_training_config()
+    training_config['use_syntax_bias'] = use_syntax_bias
+    training_config['curriculum_start_threshold'] = config.get('curriculum_learning.start_threshold', 20)
+    training_config['curriculum_end_threshold'] = config.get('curriculum_learning.end_threshold', 128)
+    training_config['curriculum_strategy'] = config.get('curriculum_learning.strategy', 'linear')
+    
+    print("\nStarting curriculum training...")
+    trainer = CurriculumTrainer(
+        model=model,
+        curriculum_data_manager=data_manager,
+        val_loader=val_loader,
+        src_vocab=data_manager.src_vocab,
+        tgt_vocab=data_manager.tgt_vocab,
+        config=training_config
+    )
+    
+    trainer.train_with_curriculum(epochs=config.get('training.epochs', 30))
+    
+    print("\nCurriculum Training completed!")
     return trainer, data_manager
 
 
@@ -353,14 +442,20 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''
 Examples:
-  # Train a model with sinusoidal positional encoding
+  # Train a model with standard training
   python main.py train --config config/config.yaml
   
-  # Train with learnable positional encoding
-  python main.py train --config config/config.yaml --pos-encoding learnable
+  # Train with curriculum learning and syntax bias
+  python main.py train_curriculum --config config/config.yaml --use-syntax-bias
+  
+  # Train with flipped positional encoding
+  python main.py train_curriculum --config config/config.yaml --pos-encoding flipped
+  
+  # Train with rotary flipped positional encoding
+  python main.py train_curriculum --config config/config.yaml --pos-encoding rotary_flipped
   
   # Evaluate a trained model
-  python main.py evaluate --config config/config.yaml --checkpoint checkpoints/best_model_sinusoidal.pt
+  python main.py evaluate --config config/config.yaml --checkpoint checkpoints/best_model_rotary.pt
   
   # Compare different positional encodings
   python main.py compare --config config/config.yaml
@@ -375,8 +470,8 @@ Examples:
     
     parser.add_argument(
         'mode',
-        choices=['train', 'evaluate', 'compare', 'translate'],
-        help='Operation mode: train, evaluate, compare, or translate'
+        choices=['train', 'train_curriculum', 'evaluate', 'compare', 'translate'],
+        help='Operation mode: train, train_curriculum, evaluate, compare, or translate'
     )
     
     parser.add_argument(
@@ -388,8 +483,14 @@ Examples:
     
     parser.add_argument(
         '--pos-encoding',
-        choices=['sinusoidal', 'learnable', 'rotary'],
+        choices=['sinusoidal', 'learnable', 'rotary', 'flipped', 'rotary_flipped'],
         help='Positional encoding type (overrides config)'
+    )
+    
+    parser.add_argument(
+        '--use-syntax-bias',
+        action='store_true',
+        help='Enable syntax tree structure bias in attention'
     )
     
     parser.add_argument(
@@ -427,7 +528,7 @@ Examples:
     args = parser.parse_args()
     
     print("\n" + "=" * 60)
-    print("Transformer-based Machine Translation System")
+    print("Transformer-based Machine Translation System v2.0")
     print("=" * 60)
     
     print(f"\nMode: {args.mode}")
@@ -439,8 +540,15 @@ Examples:
         config.update('model.pos_encoding', args.pos_encoding)
         print(f"Positional encoding: {args.pos_encoding}")
         
+    if args.use_syntax_bias:
+        config.update('model.use_syntax_bias', True)
+        print(f"Syntax Tree Bias: Enabled")
+        
     if args.mode == 'train':
         train_model(args, config)
+        
+    elif args.mode == 'train_curriculum':
+        train_with_curriculum(args, config)
         
     elif args.mode == 'evaluate':
         evaluate_model(args, config)

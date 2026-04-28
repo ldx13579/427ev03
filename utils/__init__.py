@@ -1,7 +1,15 @@
-from .trainer import LabelSmoothingLoss, WarmupScheduler, Trainer, Translator
-from .evaluator import BLEUEvaluator, AlignmentAnalyzer, PositionalEncodingComparator, LongSentenceEvaluator
+from .trainer import (
+    LabelSmoothingLoss, WarmupScheduler, Trainer, Translator,
+    CurriculumTrainer, PositionalEncodingExperiment
+)
+from .evaluator import (
+    BLEUEvaluator, AlignmentAnalyzer, PositionalEncodingComparator, LongSentenceEvaluator
+)
+from .config import ConfigManager
 
 __all__ = [
     'LabelSmoothingLoss', 'WarmupScheduler', 'Trainer', 'Translator',
-    'BLEUEvaluator', 'AlignmentAnalyzer', 'PositionalEncodingComparator', 'LongSentenceEvaluator'
+    'CurriculumTrainer', 'PositionalEncodingExperiment',
+    'BLEUEvaluator', 'AlignmentAnalyzer', 'PositionalEncodingComparator', 'LongSentenceEvaluator',
+    'ConfigManager'
 ]

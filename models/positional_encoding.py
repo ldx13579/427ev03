@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import math
+from typing import Optional, Tuple
 
 
 class SinusoidalPositionalEncoding(nn.Module):
@@ -81,3 +82,103 @@ class RotaryPositionalEncoding(nn.Module):
         x1 = x[..., :x.shape[-1] // 2]
         x2 = x[..., x.shape[-1] // 2:]
         return torch.cat((-x2, x1), dim=-1)
+
+
+class FlippedPositionalEncoding(nn.Module):
+    def __init__(self, d_model: int, max_len: int = 5000, base: float = 10000.0, 
+                 dropout: float = 0.1, use_bidirectional: bool = True):
+        super().__init__()
+        self.d_model = d_model
+        self.max_len = max_len
+        self.base = base
+        self.use_bidirectional = use_bidirectional
+        self.dropout = nn.Dropout(p=dropout)
+        
+        self.forward_weights = nn.Parameter(torch.ones(1))
+        self.backward_weights = nn.Parameter(torch.ones(1))
+        self.gate = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.Tanh(),
+            nn.Linear(d_model // 2, 2),
+            nn.Softmax(dim=-1)
+        )
+        
+        self._build_positional_encodings(max_len, d_model, base)
+        
+    def _build_positional_encodings(self, max_len: int, d_model: int, base: float):
+        pe_forward = torch.zeros(max_len, d_model)
+        pe_backward = torch.zeros(max_len, d_model)
+        
+        position_forward = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        position_backward = torch.arange(max_len - 1, -1, -1, dtype=torch.float).unsqueeze(1)
+        
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(base) / d_model))
+        
+        pe_forward[:, 0::2] = torch.sin(position_forward * div_term)
+        pe_forward[:, 1::2] = torch.cos(position_forward * div_term)
+        
+        pe_backward[:, 0::2] = torch.sin(position_backward * div_term)
+        pe_backward[:, 1::2] = torch.cos(position_backward * div_term)
+        
+        pe_forward = pe_forward.unsqueeze(0)
+        pe_backward = pe_backward.unsqueeze(0)
+        
+        self.register_buffer('pe_forward', pe_forward)
+        self.register_buffer('pe_backward', pe_backward)
+        
+    def forward(self, x: torch.Tensor, seq_lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
+        batch_size, seq_len, d_model = x.shape
+        
+        pe_fwd = self.pe_forward[:, :seq_len, :]
+        pe_bwd = self.pe_backward[:, :seq_len, :]
+        
+        if self.use_bidirectional and seq_lengths is not None:
+            gates = self.gate(x)
+            gate_fwd = gates[..., 0:1]
+            gate_bwd = gates[..., 1:2]
+            
+            pe_combined = gate_fwd * pe_fwd + gate_bwd * pe_bwd
+        elif self.use_bidirectional:
+            fw = torch.sigmoid(self.forward_weights)
+            bw = torch.sigmoid(self.backward_weights)
+            pe_combined = fw * pe_fwd + bw * pe_bwd
+        else:
+            pe_combined = pe_fwd + pe_backward
+            
+        x = x + pe_combined
+        return self.dropout(x)
+
+
+class RotaryFlippedPositionalEncoding(nn.Module):
+    def __init__(self, d_model: int, max_len: int = 5000, base: float = 10000.0):
+        super().__init__()
+        self.d_model = d_model
+        self.max_len = max_len
+        self.base = base
+        
+        self.rotary_forward = RotaryPositionalEncoding(d_model // 2, max_len, base)
+        self.rotary_backward = RotaryPositionalEncoding(d_model // 2, max_len, base)
+        
+        self.mix_weights = nn.Parameter(torch.ones(2) / 2.0)
+        
+    def forward(self, q: torch.Tensor, k: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        q_fwd, q_bwd = q.chunk(2, dim=-1)
+        k_fwd, k_bwd = k.chunk(2, dim=-1)
+        
+        q_fwd_rot, k_fwd_rot = self.rotary_forward(q_fwd, k_fwd)
+        
+        seq_len = q.size(2)
+        q_bwd_flipped = torch.flip(q_bwd, dims=[2])
+        k_bwd_flipped = torch.flip(k_bwd, dims=[2])
+        q_bwd_rot, k_bwd_rot = self.rotary_backward(q_bwd_flipped, k_bwd_flipped)
+        q_bwd_rot = torch.flip(q_bwd_rot, dims=[2])
+        k_bwd_rot = torch.flip(k_bwd_rot, dims=[2])
+        
+        mix_weights = torch.softmax(self.mix_weights, dim=0)
+        q_out = mix_weights[0] * q_fwd_rot + mix_weights[1] * q_bwd_rot
+        k_out = mix_weights[0] * k_fwd_rot + mix_weights[1] * k_bwd_rot
+        
+        q_out = torch.cat([q_fwd_rot, q_bwd_rot], dim=-1)
+        k_out = torch.cat([k_fwd_rot, k_bwd_rot], dim=-1)
+        
+        return q_out, k_out

@@ -234,3 +234,149 @@ class DataManager:
         self.tgt_vocab.word2idx = vocab_data['tgt_vocab']['word2idx']
         self.tgt_vocab.idx2word = vocab_data['tgt_vocab']['idx2word']
         self.tgt_vocab.counter = vocab_data['tgt_vocab']['counter']
+
+
+class CurriculumLearningSampler:
+    def __init__(self, src_lengths: List[int], tgt_lengths: List[int],
+                 batch_size: int, total_epochs: int,
+                 start_threshold: int = 20, end_threshold: int = 128,
+                 strategy: str = 'linear'):
+        self.src_lengths = src_lengths
+        self.tgt_lengths = tgt_lengths
+        self.batch_size = batch_size
+        self.total_epochs = total_epochs
+        self.start_threshold = start_threshold
+        self.end_threshold = end_threshold
+        self.strategy = strategy
+        
+        self.current_epoch = 0
+        self.indices = list(range(len(src_lengths)))
+        
+        self._sort_by_length()
+        
+    def _sort_by_length(self):
+        combined = list(zip(self.indices, self.src_lengths, self.tgt_lengths))
+        combined.sort(key=lambda x: max(x[1], x[2]))
+        self.sorted_indices = [x[0] for x in combined]
+        self.sorted_lengths = [max(x[1], x[2]) for x in combined]
+        
+    def get_current_threshold(self) -> int:
+        if self.strategy == 'linear':
+            progress = self.current_epoch / max(self.total_epochs - 1, 1)
+            threshold = int(self.start_threshold + progress * (self.end_threshold - self.start_threshold))
+        elif self.strategy == 'exponential':
+            progress = self.current_epoch / max(self.total_epochs - 1, 1)
+            ratio = (self.end_threshold / self.start_threshold) ** progress
+            threshold = int(self.start_threshold * ratio)
+        elif self.strategy == 'step':
+            step_size = self.total_epochs // 5
+            step = min(self.current_epoch // step_size, 4)
+            threshold = self.start_threshold + step * (self.end_threshold - self.start_threshold) // 4
+        else:
+            threshold = self.end_threshold
+            
+        return min(threshold, self.end_threshold)
+    
+    def get_epoch_indices(self) -> List[int]:
+        threshold = self.get_current_threshold()
+        
+        eligible_indices = []
+        for idx, length in zip(self.sorted_indices, self.sorted_lengths):
+            if length <= threshold:
+                eligible_indices.append(idx)
+                
+        import random
+        random.shuffle(eligible_indices)
+        
+        num_batches = len(eligible_indices) // self.batch_size
+        selected_indices = eligible_indices[:num_batches * self.batch_size]
+        
+        return selected_indices
+    
+    def step(self):
+        self.current_epoch += 1
+        
+    def reset(self):
+        self.current_epoch = 0
+
+
+class CurriculumDataManager(DataManager):
+    def __init__(self, config: Dict):
+        super().__init__(config)
+        self.src_texts = []
+        self.tgt_texts = []
+        self.src_lengths = []
+        self.tgt_lengths = []
+        self.sampler = None
+        
+    def load_and_prepare_curriculum(self, filepath: str, build_vocab: bool = False,
+                                     min_freq: int = 5) -> Tuple[List[str], List[str]]:
+        src_texts, tgt_texts = self.load_parallel_data(filepath)
+        
+        processed_src, processed_tgt = self.preprocess_data(
+            src_texts, tgt_texts, build_vocab, min_freq
+        )
+        
+        self.src_texts = processed_src
+        self.tgt_texts = processed_tgt
+        
+        self.src_lengths = [len(text.split()) for text in processed_src]
+        self.tgt_lengths = [len(text.split()) for text in processed_tgt]
+        
+        return processed_src, processed_tgt
+    
+    def create_curriculum_sampler(self, batch_size: int, total_epochs: int,
+                                    start_threshold: int = 20, end_threshold: int = 128,
+                                    strategy: str = 'linear') -> CurriculumLearningSampler:
+        self.sampler = CurriculumLearningSampler(
+            src_lengths=self.src_lengths,
+            tgt_lengths=self.tgt_lengths,
+            batch_size=batch_size,
+            total_epochs=total_epochs,
+            start_threshold=start_threshold,
+            end_threshold=end_threshold,
+            strategy=strategy
+        )
+        return self.sampler
+    
+    def get_current_dataloader(self, max_seq_len: int = 128,
+                                batch_size: int = 32) -> DataLoader:
+        if self.sampler is None:
+            raise ValueError("Curriculum sampler not initialized. Call create_curriculum_sampler first.")
+            
+        current_indices = self.sampler.get_epoch_indices()
+        
+        if not current_indices:
+            threshold = self.sampler.get_current_threshold()
+            raise ValueError(f"No eligible data for current threshold {threshold}. "
+                           f"Consider lowering start_threshold or increasing epochs.")
+            
+        current_src = [self.src_texts[i] for i in current_indices]
+        current_tgt = [self.tgt_texts[i] for i in current_indices]
+        
+        return self.create_dataloader(
+            current_src, current_tgt,
+            batch_size=batch_size,
+            shuffle=True,
+            max_seq_len=max_seq_len
+        )
+    
+    def get_curriculum_stats(self) -> Dict:
+        if self.sampler is None:
+            return {'error': 'Curriculum sampler not initialized'}
+            
+        threshold = self.sampler.get_current_threshold()
+        current_indices = self.sampler.get_epoch_indices()
+        
+        eligible_count = sum(1 for l in self.sampler.sorted_lengths if l <= threshold)
+        
+        return {
+            'current_epoch': self.sampler.current_epoch,
+            'current_threshold': threshold,
+            'total_samples': len(self.src_lengths),
+            'eligible_samples': eligible_count,
+            'selected_samples': len(current_indices),
+            'min_length': min(self.src_lengths + self.tgt_lengths),
+            'max_length': max(self.src_lengths + self.tgt_lengths),
+            'avg_length': sum(self.src_lengths + self.tgt_lengths) / (2 * len(self.src_lengths))
+        }
