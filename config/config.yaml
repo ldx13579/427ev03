@@ -1,0 +1,118 @@
+transformer_version: "3.0.0"
+
+data:
+  source_lang: "zh"
+  target_lang: "en"
+  max_seq_len: 128
+  min_freq: 5
+  train_file: "data/train.txt"
+  val_file: "data/val.txt"
+  test_file: "data/test.txt"
+  vocab_file: "data/vocab.pkl"
+
+model:
+  d_model: 512
+  d_ff: 2048
+  n_heads: 8
+  n_layers: 6
+  dropout: 0.1
+  pos_encoding: "rotary"
+  share_embeddings: true
+  use_syntax_bias: false
+
+style_adapter:
+  enabled: true
+  num_style_adapters: 3
+  style_embedding_dim: 256
+  style_vocab_size: 20
+  default_style: "neutral"
+
+styles:
+  - name: "formal"
+    description: "正式、礼貌的翻译风格"
+    expected_length_bias: 1.2
+  - name: "informal"
+    description: "非正式、口语化的翻译风格"
+    expected_length_bias: 0.9
+  - name: "technical"
+    description: "技术、专业的翻译风格"
+    expected_length_bias: 1.3
+  - name: "creative"
+    description: "创意、文学性的翻译风格"
+    expected_length_bias: 1.1
+  - name: "neutral"
+    description: "中性、平衡的翻译风格"
+    expected_length_bias: 1.0
+  - name: "simple"
+    description: "简单、易懂的翻译风格"
+    expected_length_bias: 0.8
+  - name: "detailed"
+    description: "详细、完整的翻译风格"
+    expected_length_bias: 1.4
+  - name: "poetic"
+    description: "诗意、优美的翻译风格"
+    expected_length_bias: 1.05
+  - name: "business"
+    description: "商务、专业的翻译风格"
+    expected_length_bias: 1.15
+  - name: "casual"
+    description: "随意、轻松的翻译风格"
+    expected_length_bias: 0.95
+
+reinforcement_learning:
+  enabled: true
+  rl_learning_rate: 1e-5
+  bleu_weight: 0.7
+  length_weight: 0.3
+  length_penalty_factor: 0.1
+  target_length_ratio: 1.0
+  max_grad_norm: 1.0
+  gamma: 0.99
+  baseline_momentum: 0.9
+  rl_epochs: 10
+  rl_samples_per_epoch: 100
+
+training:
+  batch_size: 32
+  epochs: 30
+  learning_rate: 0.0001
+  warmup_steps: 4000
+  grad_clip: 1.0
+  label_smoothing: 0.1
+  early_stopping_patience: 5
+
+curriculum_learning:
+  enabled: true
+  start_threshold: 20
+  end_threshold: 128
+  strategy: "linear"
+
+pos_encodings:
+  - "sinusoidal"
+  - "learnable"
+  - "rotary"
+  - "flipped"
+  - "rotary_flipped"
+
+comparison:
+  encodings_to_compare:
+    - "rotary"
+    - "flipped"
+    - "rotary_flipped"
+  styles_to_compare:
+    - "formal"
+    - "informal"
+    - "technical"
+    - "neutral"
+  long_sentence_threshold: 50
+  metrics:
+    - "bleu"
+    - "alignment_quality"
+    - "convergence_epoch"
+    - "inference_time"
+
+logging:
+  log_dir: "logs"
+  checkpoint_dir: "checkpoints"
+  log_interval: 100
+  eval_interval: 1000
