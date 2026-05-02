@@ -43,40 +43,110 @@ class LightweightAdapter(nn.Module):
 
 class StyleGatingModule(nn.Module):
     def __init__(self, d_model: int, num_adapters: int = 3, 
-                 style_embedding_dim: int = 256, temperature: float = 1.0):
+                 style_embedding_dim: int = 256, temperature: float = 1.0,
+                 use_content_aware_gating: bool = True,
+                 use_adaptive_gate: bool = True):
         super().__init__()
         self.d_model = d_model
         self.num_adapters = num_adapters
         self.style_embedding_dim = style_embedding_dim
         self.temperature = temperature
+        self.use_content_aware_gating = use_content_aware_gating
+        self.use_adaptive_gate = use_adaptive_gate
         
-        self.style_proj = nn.Sequential(
-            nn.Linear(style_embedding_dim, d_model),
-            nn.Tanh(),
+        self.style_to_hidden = nn.Sequential(
+            nn.Linear(style_embedding_dim, d_model * 2),
+            nn.LayerNorm(d_model * 2),
+            nn.GELU(),
+            nn.Linear(d_model * 2, d_model),
+            nn.LayerNorm(d_model),
+            nn.Tanh()
+        )
+        
+        self.style_gate = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
             nn.Linear(d_model, num_adapters),
             nn.Softmax(dim=-1)
         )
         
+        if use_content_aware_gating:
+            self.content_proj = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.LayerNorm(d_model // 2),
+                nn.GELU()
+            )
+            
+            self.style_content_fusion = nn.Sequential(
+                nn.Linear(d_model + d_model // 2, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Linear(d_model, num_adapters),
+                nn.Softmax(dim=-1)
+            )
+            
+            self.fusion_weight = nn.Parameter(torch.tensor(0.5))
+            
+        if use_adaptive_gate:
+            self.adaptive_gate = nn.Sequential(
+                nn.Linear(d_model * 2, d_model),
+                nn.LayerNorm(d_model),
+                nn.Tanh(),
+                nn.Linear(d_model, 1),
+                nn.Sigmoid()
+            )
+            
         self.content_gate = nn.Sequential(
             nn.Linear(d_model, d_model // 2),
+            nn.LayerNorm(d_model // 2),
             nn.Tanh(),
             nn.Linear(d_model // 2, 1),
             nn.Sigmoid()
         )
         
+        self._init_weights()
+        
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+        
     def forward(self, style_embedding: torch.Tensor, 
                 adapter_outputs: List[torch.Tensor],
                 original_enc_output: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         batch_size = style_embedding.size(0)
+        seq_len = original_enc_output.size(1)
         
         if style_embedding.dim() == 2:
             style_embedding = style_embedding.unsqueeze(1)
             
-        gating_weights = self.style_proj(style_embedding)
+        style_hidden = self.style_to_hidden(style_embedding)
         
-        seq_len = adapter_outputs[0].size(1)
-        if gating_weights.size(1) == 1:
-            gating_weights = gating_weights.expand(-1, seq_len, -1)
+        if style_hidden.size(1) == 1:
+            style_hidden_expanded = style_hidden.expand(-1, seq_len, -1)
+        else:
+            style_hidden_expanded = style_hidden
+            
+        gating_weights = self.style_gate(style_hidden_expanded)
+        
+        if self.use_content_aware_gating:
+            content_features = self.content_proj(original_enc_output)
+            
+            style_content_concat = torch.cat(
+                [style_hidden_expanded, content_features],
+                dim=-1
+            )
+            
+            content_aware_weights = self.style_content_fusion(style_content_concat)
+            
+            fusion_weight = torch.sigmoid(self.fusion_weight)
+            gating_weights = (
+                fusion_weight * content_aware_weights +
+                (1 - fusion_weight) * gating_weights
+            )
             
         stacked_adapters = torch.stack(adapter_outputs, dim=-1)
         
@@ -85,9 +155,21 @@ class StyleGatingModule(nn.Module):
             dim=-1
         )
         
-        content_weights = self.content_gate(original_enc_output)
+        if self.use_adaptive_gate:
+            concat_features = torch.cat(
+                [style_hidden_expanded, original_enc_output],
+                dim=-1
+            )
+            adaptive_alpha = self.adaptive_gate(concat_features)
+        else:
+            adaptive_alpha = self.content_gate(original_enc_output)
+            
+        content_weights = adaptive_alpha
         
-        final_output = content_weights * weighted_output + (1 - content_weights) * original_enc_output
+        final_output = (
+            content_weights * weighted_output +
+            (1 - content_weights) * original_enc_output
+        )
         
         return final_output, gating_weights
 

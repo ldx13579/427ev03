@@ -720,24 +720,53 @@ class RLTrainer:
         ref_len = len(reference)
         
         if style_config and hasattr(style_config, 'expected_length_bias'):
-            target_ratio = style_config.expected_length_bias
+            style_bias = style_config.expected_length_bias
         else:
-            target_ratio = self.rl_config['target_length_ratio']
+            style_bias = self.rl_config['target_length_ratio']
             
-        expected_ref_len = ref_len if ref_len > 0 else 10
-        target_len = expected_ref_len * target_ratio
+        if src_length is not None and src_length > 0:
+            base_length = src_length
+            reward_components['src_length_used'] = src_length
+        else:
+            base_length = ref_len if ref_len > 0 else 10
+            reward_components['src_length_used'] = None
+            reward_components['used_reference_length'] = True
+            
+        target_len = base_length * style_bias
         
-        length_diff = abs(hyp_len - target_len)
-        length_penalty = -self.rl_config['length_penalty_factor'] * length_diff
+        min_length = max(3, int(base_length * 0.5))
+        max_length = int(base_length * 3.0)
         
         if hyp_len == 0:
-            length_penalty -= 2.0
+            length_penalty = -5.0
+        elif hyp_len < min_length:
+            under_penalty = (min_length - hyp_len) * self.rl_config['length_penalty_factor'] * 2
+            length_penalty = -under_penalty
+        elif hyp_len > max_length:
+            over_penalty = (hyp_len - max_length) * self.rl_config['length_penalty_factor'] * 2
+            length_penalty = -over_penalty
+        else:
+            length_diff = abs(hyp_len - target_len)
+            length_penalty = -self.rl_config['length_penalty_factor'] * length_diff
             
+        if target_len > 0:
+            length_ratio_score = 1.0 - abs(hyp_len / target_len - 1.0)
+            length_ratio_score = max(length_ratio_score, 0.0)
+            reward_components['length_ratio_score'] = length_ratio_score
+        else:
+            length_ratio_score = 0.0
+            reward_components['length_ratio_score'] = 0.0
+            
+        reward_components['target_length'] = target_len
+        reward_components['base_length'] = base_length
+        reward_components['hypothesis_length'] = hyp_len
+        reward_components['reference_length'] = ref_len
         reward_components['length_penalty'] = length_penalty
+        reward_components['style_bias'] = style_bias
         
         total_reward = (
             self.rl_config['bleu_weight'] * bleu_reward +
-            self.rl_config['length_weight'] * length_penalty
+            self.rl_config['length_weight'] * (length_penalty + length_ratio_score)
         )
         
         reward_components['total_reward'] = total_reward
@@ -847,7 +876,7 @@ class RLTrainer:
     def train_episode(self, src: torch.Tensor, tgt: torch.Tensor,
                       src_lens: torch.Tensor, tgt_lens: torch.Tensor,
                       references: List[List[str]],
-                      style_input=None,
+                      style_name: str = None,
                       style_config=None) -> Dict[str, float]:
         self.model.train()
         self.optimizer.zero_grad()
@@ -857,13 +886,13 @@ class RLTrainer:
         src_mask = (src != self.src_vocab['<pad>']).unsqueeze(1).unsqueeze(2)
         
         enc_output, _ = self.model.encode(
-            src, src_mask, style_input=style_input
+            src, src_mask, style_name=style_name
         )
         
         generated_tokens, log_probs, _ = self.generate_sequence_with_log_probs(
             enc_output, src_mask, 
             max_len=self.config.get('max_seq_len', 128),
-            style_input=style_input
+            style_name=style_name
         )
         
         rewards = []
@@ -964,7 +993,7 @@ class RLTrainer:
                     
                     with torch.no_grad():
                         enc_output, _ = self.model.encode(
-                            src_single, src_mask, style_input=style_name
+                            src_single, src_mask, style_name=style_name
                         )
                         
                         hyp_tokens = self._greedy_decode(enc_output, src_mask)

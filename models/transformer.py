@@ -83,17 +83,17 @@ class Transformer(nn.Module):
                 syntax_boundaries: Optional[torch.Tensor] = None,
                 src_lengths: Optional[torch.Tensor] = None,
                 tgt_lengths: Optional[torch.Tensor] = None,
-                style_input=None,
-                style_embedding: Optional[torch.Tensor] = None,
+                style_name: str = None,
                 return_style_weights: bool = False) -> dict:
         enc_output, enc_attn_weights = self.encoder(
             src, src_mask, syntax_boundaries, src_lengths
         )
         
         style_weights = None
-        if self.use_style_adapter and (style_input is not None or style_embedding is not None):
+        if self.use_style_adapter and style_name is not None:
+            style_embedding = self.style_adapter.style_encoder(style_name)
             enc_output, style_weights = self.style_adapter(
-                enc_output, style_input, style_embedding, return_weights=True
+                enc_output, style_embedding=style_embedding, return_weights=True
             )
         
         dec_output, dec_self_attn_weights, dec_cross_attn_weights = self.decoder(
@@ -117,17 +117,17 @@ class Transformer(nn.Module):
     def encode(self, src: torch.Tensor, src_mask: torch.Tensor = None,
                syntax_boundaries: Optional[torch.Tensor] = None,
                src_lengths: Optional[torch.Tensor] = None,
-               style_input=None,
-               style_embedding: Optional[torch.Tensor] = None,
+               style_name: str = None,
                return_style_weights: bool = False) -> Tuple[torch.Tensor, ...]:
         enc_output, enc_attn_weights = self.encoder(
             src, src_mask, syntax_boundaries, src_lengths
         )
         
         style_weights = None
-        if self.use_style_adapter and (style_input is not None or style_embedding is not None):
+        if self.use_style_adapter and style_name is not None:
+            style_embedding = self.style_adapter.style_encoder(style_name)
             enc_output, style_weights = self.style_adapter(
-                enc_output, style_input, style_embedding, return_weights=True
+                enc_output, style_embedding=style_embedding, return_weights=True
             )
             
         if return_style_weights and style_weights is not None:

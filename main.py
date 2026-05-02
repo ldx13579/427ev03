@@ -425,7 +425,7 @@ def train_with_rl(args, config):
                 src, batch['tgt'].to(rl_trainer.device),
                 src_lens, batch['tgt_lens'],
                 references,
-                style_input=args.style,
+                style_name=args.style,
                 style_config=style_config
             )
             
@@ -596,14 +596,9 @@ def translate_single_with_style(model, src_text, style,
     src_mask = (src_tensor != src_vocab['<pad>']).unsqueeze(1).unsqueeze(2)
     
     with torch.no_grad():
-        style_embedding = None
-        if style and model.use_style_adapter:
-            style_embedding = model.get_style_embedding(style)
-        
         enc_output, enc_attn_weights = model.encode(
             src_tensor, src_mask,
-            style_input=style if model.use_style_adapter else None,
-            style_embedding=style_embedding
+            style_name=style if model.use_style_adapter else None
         )
         
         batch_size = enc_output.size(0)
