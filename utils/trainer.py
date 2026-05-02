@@ -660,3 +660,405 @@ class PositionalEncodingExperiment:
         with open(filepath, 'w', encoding='utf-8') as f:
             json.dump(self.results, f, indent=2, ensure_ascii=False)
         print(f"Experiment results saved to: {filepath}")
+
+
+class RLTrainer:
+    def __init__(self, model: nn.Module, translator,
+                 src_vocab, tgt_vocab, config: dict,
+                 device: Optional[torch.device] = None,
+                 bleu_evaluator=None):
+        self.model = model
+        self.translator = translator
+        self.src_vocab = src_vocab
+        self.tgt_vocab = tgt_vocab
+        self.config = config
+        self.device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        self.model.to(self.device)
+        self.model.train()
+        
+        self.bleu_evaluator = bleu_evaluator
+        
+        self.optimizer = Adam(
+            self.model.parameters(),
+            lr=config.get('rl_learning_rate', 1e-5),
+            betas=(0.9, 0.98),
+            eps=1e-9
+        )
+        
+        self.rl_config = {
+            'bleu_weight': config.get('bleu_weight', 0.7),
+            'length_weight': config.get('length_weight', 0.3),
+            'length_penalty_factor': config.get('length_penalty_factor', 0.1),
+            'target_length_ratio': config.get('target_length_ratio', 1.0),
+            'max_grad_norm': config.get('max_grad_norm', 1.0),
+            'gamma': config.get('gamma', 0.99),
+            'baseline_momentum': config.get('baseline_momentum', 0.9)
+        }
+        
+        self.baseline = 0.0
+        self.episode_count = 0
+        self.reward_history = []
+        
+    def compute_reward(self, hypothesis: List[str], reference: List[str],
+                       src_length: Optional[int] = None,
+                       style_config=None) -> Tuple[float, Dict[str, float]]:
+        reward_components = {}
+        
+        if self.bleu_evaluator is not None and len(hypothesis) > 0:
+            try:
+                bleu_result = self.bleu_evaluator.compute_bleu([reference], [hypothesis])
+                bleu_reward = bleu_result['bleu']
+            except Exception:
+                bleu_reward = 0.0
+        else:
+            bleu_reward = self._compute_approximate_bleu(hypothesis, reference)
+            
+        reward_components['bleu_reward'] = bleu_reward
+        
+        hyp_len = len(hypothesis)
+        ref_len = len(reference)
+        
+        if style_config and hasattr(style_config, 'expected_length_bias'):
+            target_ratio = style_config.expected_length_bias
+        else:
+            target_ratio = self.rl_config['target_length_ratio']
+            
+        expected_ref_len = ref_len if ref_len > 0 else 10
+        target_len = expected_ref_len * target_ratio
+        
+        length_diff = abs(hyp_len - target_len)
+        length_penalty = -self.rl_config['length_penalty_factor'] * length_diff
+        
+        if hyp_len == 0:
+            length_penalty -= 2.0
+            
+        reward_components['length_penalty'] = length_penalty
+        
+        total_reward = (
+            self.rl_config['bleu_weight'] * bleu_reward +
+            self.rl_config['length_weight'] * length_penalty
+        )
+        
+        reward_components['total_reward'] = total_reward
+        
+        return total_reward, reward_components
+    
+    def _compute_approximate_bleu(self, hypothesis: List[str], 
+                                    reference: List[str], max_n: int = 4) -> float:
+        if len(hypothesis) == 0 or len(reference) == 0:
+            return 0.0
+            
+        precisions = []
+        
+        for n in range(1, max_n + 1):
+            hyp_ngrams = self._get_ngrams(hypothesis, n)
+            ref_ngrams = self._get_ngrams(reference, n)
+            
+            if len(hyp_ngrams) == 0:
+                precisions.append(0.0)
+                continue
+                
+            hyp_count = Counter(hyp_ngrams)
+            ref_count = Counter(ref_ngrams)
+            
+            matches = 0
+            for ngram, count in hyp_count.items():
+                matches += min(count, ref_count.get(ngram, 0))
+                
+            precision = matches / len(hyp_ngrams)
+            precisions.append(precision)
+            
+        if all(p == 0 for p in precisions):
+            return 0.0
+            
+        log_precisions = [math.log(max(p, 1e-8)) for p in precisions]
+        geo_mean = math.exp(sum(log_precisions) / len(log_precisions))
+        
+        hyp_len = len(hypothesis)
+        ref_len = len(reference)
+        
+        if hyp_len > ref_len:
+            brevity_penalty = 1.0
+        else:
+            brevity_penalty = math.exp(1 - ref_len / max(hyp_len, 1))
+            
+        return brevity_penalty * geo_mean
+    
+    def _get_ngrams(self, tokens: List[str], n: int) -> List[Tuple]:
+        if len(tokens) < n:
+            return []
+        return [tuple(tokens[i:i + n]) for i in range(len(tokens) - n + 1)]
+    
+    def generate_sequence_with_log_probs(self, enc_output: torch.Tensor, 
+                                           src_mask: torch.Tensor,
+                                           max_len: int = 128,
+                                           style_input=None) -> Tuple[List[int], torch.Tensor, List[torch.Tensor]]:
+        batch_size = enc_output.size(0)
+        
+        sos_token = self.tgt_vocab['<sos>']
+        eos_token = self.tgt_vocab['<eos>']
+        
+        generated_tokens = []
+        log_probs = []
+        all_probs = []
+        
+        current_input = torch.full((batch_size, 1), sos_token, 
+                                   dtype=torch.long, device=self.device)
+        
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=self.device)
+        
+        for step in range(max_len):
+            tgt_mask = self._generate_look_ahead_mask(current_input.size(1))
+            tgt_mask = tgt_mask.to(self.device)
+            
+            with torch.set_grad_enabled(True):
+                dec_output, _, _ = self.model.decode(
+                    current_input, enc_output, src_mask, tgt_mask
+                )
+                
+                logits = self.model.generator(dec_output[:, -1, :])
+                log_probs_step = F.log_softmax(logits, dim=-1)
+                
+                probs = F.softmax(logits, dim=-1)
+                next_tokens = torch.multinomial(probs, 1).squeeze(-1)
+                
+                selected_log_probs = log_probs_step.gather(1, next_tokens.unsqueeze(-1)).squeeze(-1)
+                
+                generated_tokens.append(next_tokens.cpu().tolist())
+                log_probs.append(selected_log_probs)
+                all_probs.append(probs)
+                
+                next_tokens[finished] = eos_token
+                finished = finished | (next_tokens == eos_token)
+                
+                current_input = torch.cat([current_input, next_tokens.unsqueeze(-1)], dim=-1)
+                
+                if finished.all():
+                    break
+                    
+        return generated_tokens, torch.stack(log_probs, dim=1), all_probs
+    
+    def _generate_look_ahead_mask(self, seq_len: int) -> torch.Tensor:
+        mask = (torch.triu(torch.ones(seq_len, seq_len), diagonal=1) == 0)
+        mask = mask.float().masked_fill(mask == 0, float('-inf')).masked_fill(mask == 1, float(0.0))
+        return mask.unsqueeze(0).unsqueeze(0)
+    
+    def train_episode(self, src: torch.Tensor, tgt: torch.Tensor,
+                      src_lens: torch.Tensor, tgt_lens: torch.Tensor,
+                      references: List[List[str]],
+                      style_input=None,
+                      style_config=None) -> Dict[str, float]:
+        self.model.train()
+        self.optimizer.zero_grad()
+        
+        batch_size = src.size(0)
+        
+        src_mask = (src != self.src_vocab['<pad>']).unsqueeze(1).unsqueeze(2)
+        
+        enc_output, _ = self.model.encode(
+            src, src_mask, style_input=style_input
+        )
+        
+        generated_tokens, log_probs, _ = self.generate_sequence_with_log_probs(
+            enc_output, src_mask, 
+            max_len=self.config.get('max_seq_len', 128),
+            style_input=style_input
+        )
+        
+        rewards = []
+        all_reward_components = []
+        
+        for i in range(batch_size):
+            hyp_tokens = [generated_tokens[t][i] for t in range(len(generated_tokens))]
+            
+            eos_idx = -1
+            for t, tok in enumerate(hyp_tokens):
+                if tok == self.tgt_vocab['<eos>']:
+                    eos_idx = t
+                    break
+                    
+            if eos_idx > 0:
+                hyp_tokens = hyp_tokens[:eos_idx]
+                
+            hypothesis = self.tgt_vocab.indices_to_words(hyp_tokens)
+            reference = references[i]
+            
+            reward, reward_components = self.compute_reward(
+                hypothesis, reference, src_lens[i].item(), style_config
+            )
+            
+            rewards.append(reward)
+            all_reward_components.append(reward_components)
+            
+        rewards_tensor = torch.tensor(rewards, dtype=torch.float, device=self.device)
+        
+        self.baseline = (
+            self.rl_config['baseline_momentum'] * self.baseline +
+            (1 - self.rl_config['baseline_momentum']) * rewards_tensor.mean().item()
+        )
+        
+        advantages = rewards_tensor - self.baseline
+        
+        seq_len = log_probs.size(1)
+        advantages_expanded = advantages.unsqueeze(1).expand(-1, seq_len)
+        
+        loss = -(log_probs * advantages_expanded).mean()
+        
+        loss.backward()
+        
+        torch.nn.utils.clip_grad_norm_(
+            self.model.parameters(), 
+            self.rl_config['max_grad_norm']
+        )
+        
+        self.optimizer.step()
+        
+        self.episode_count += 1
+        
+        avg_reward = sum(rewards) / len(rewards)
+        self.reward_history.append(avg_reward)
+        
+        metrics = {
+            'loss': loss.item(),
+            'avg_reward': avg_reward,
+            'baseline': self.baseline,
+            'avg_bleu': sum(rc['bleu_reward'] for rc in all_reward_components) / len(all_reward_components)
+        }
+        
+        return metrics
+    
+    def evaluate_with_style(self, test_data, style_names: List[str],
+                            max_samples: int = 100) -> Dict:
+        from models.style_adapter import get_style_config
+        import time
+        
+        results = {}
+        
+        for style_name in style_names:
+            print(f"\nEvaluating with style: {style_name}")
+            style_config = get_style_config(style_name)
+            
+            total_bleu = 0.0
+            total_inference_time = 0.0
+            count = 0
+            
+            hypotheses_all = []
+            references_all = []
+            
+            for i, batch in enumerate(test_data):
+                if count >= max_samples:
+                    break
+                    
+                src = batch['src'].to(self.device)
+                src_lens = batch['src_lens']
+                
+                for j in range(src.size(0)):
+                    if count >= max_samples:
+                        break
+                        
+                    start_time = time.time()
+                    
+                    src_single = src[j:j+1]
+                    src_mask = (src_single != self.src_vocab['<pad>']).unsqueeze(1).unsqueeze(2)
+                    
+                    with torch.no_grad():
+                        enc_output, _ = self.model.encode(
+                            src_single, src_mask, style_input=style_name
+                        )
+                        
+                        hyp_tokens = self._greedy_decode(enc_output, src_mask)
+                        
+                    inference_time = time.time() - start_time
+                    
+                    hypothesis = self.tgt_vocab.indices_to_words(hyp_tokens)
+                    
+                    if '<eos>' in hypothesis:
+                        hypothesis = hypothesis[:hypothesis.index('<eos>')]
+                    if '<sos>' in hypothesis:
+                        hypothesis = hypothesis[hypothesis.index('<sos>') + 1:]
+                        
+                    hypotheses_all.append(hypothesis)
+                    total_inference_time += inference_time
+                    count += 1
+                    
+            avg_inference_time = total_inference_time / count if count > 0 else 0
+            
+            results[style_name] = {
+                'avg_inference_time': avg_inference_time,
+                'num_samples': count,
+                'style_config': {
+                    'name': style_config.style_name,
+                    'description': style_config.description,
+                    'expected_length_bias': style_config.expected_length_bias
+                }
+            }
+            
+        return results
+    
+    def _greedy_decode(self, enc_output: torch.Tensor, src_mask: torch.Tensor,
+                        max_len: int = 128) -> List[int]:
+        batch_size = enc_output.size(0)
+        
+        sos_token = self.tgt_vocab['<sos>']
+        eos_token = self.tgt_vocab['<eos>']
+        
+        current_input = torch.full((batch_size, 1), sos_token,
+                                   dtype=torch.long, device=self.device)
+        
+        for _ in range(max_len):
+            tgt_mask = self._generate_look_ahead_mask(current_input.size(1))
+            tgt_mask = tgt_mask.to(self.device)
+            
+            dec_output, _, _ = self.model.decode(
+                current_input, enc_output, src_mask, tgt_mask
+            )
+            
+            logits = self.model.generator(dec_output[:, -1, :])
+            next_tokens = logits.argmax(dim=-1)
+            
+            current_input = torch.cat([current_input, next_tokens.unsqueeze(-1)], dim=-1)
+            
+            if next_tokens[0].item() == eos_token:
+                break
+                
+        return current_input[0].cpu().tolist()
+
+
+class StyleComparisonExperiment:
+    def __init__(self, config):
+        self.config = config
+        self.results = {}
+        
+    def run_comparison(self, trainer, test_data, style_names: List[str],
+                       max_samples: int = 100) -> Dict:
+        print("\n" + "=" * 60)
+        print("STYLE COMPARISON EXPERIMENT")
+        print("=" * 60)
+        
+        results = {
+            'timestamp': datetime.now().isoformat(),
+            'styles': style_names,
+            'max_samples': max_samples,
+            'results': {}
+        }
+        
+        for style_name in style_names:
+            print(f"\nTesting style: {style_name}")
+            
+            style_results = trainer.evaluate_with_style(
+                test_data, [style_name], max_samples
+            )
+            
+            results['results'][style_name] = style_results.get(style_name, {})
+            
+            if style_name in style_results:
+                print(f"  Average inference time: {style_results[style_name]['avg_inference_time']:.4f}s")
+                
+        self.results = results
+        return results
+    
+    def save_results(self, filepath: str):
+        with open(filepath, 'w', encoding='utf-8') as f:
+            json.dump(self.results, f, indent=2, ensure_ascii=False)
+        print(f"Style comparison results saved to: {filepath}")
